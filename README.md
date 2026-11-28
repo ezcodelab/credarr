@@ -57,8 +57,12 @@ findings and refuse the same rotations.
 
 - A Docker host with network access to the services you want to audit.
 - A URL and an API key per service.
-- A supervisor that restarts Servarr apps. The LinuxServer s6 images work. A
-  bare process does not.
+- A local filesystem for `/config`. SQLite WAL and POSIX locks do not survive
+  NFS or an Unraid user share.
+- A supervisor that restarts Servarr apps. Credarr calls the app's
+  `/system/restart` endpoint, which makes the process exit. The LinuxServer s6
+  images start it again. A bare process with no supervisor stays down. See
+  [Operating](docs/OPERATING.md#servarr-own-key-rotation).
 - Python 3.11+ for the CLI, or Node 24+ to build the console from source.
 
 ### Production
@@ -80,12 +84,21 @@ services:
       - ./config:/config
 ```
 
-Open `http://localhost:8080` and create the admin password. Behind TLS, set
-`CREDARR_EXTERNAL_URL=https://credarr.example.com`. The `https` scheme enables
-secure cookies. Leave it unset for plain HTTP.
+Save the file as `compose.yaml` and run `docker compose up -d`. Behind TLS, set
+`CREDARR_EXTERNAL_URL=https://credarr.example.com` before the first start. The
+`https` scheme enables secure cookies. Leave it unset for plain HTTP.
 
 Pin `ghcr.io/ezcodelab/credarr:2.0.0` for a fixed version. The console and agent
 images publish the same tags.
+
+### First run
+
+1. Open `http://localhost:8080` and set the admin password.
+2. Select **Add app**, choose the service, enter its URL and API key, then
+   select **Connect**.
+3. Select **Run audit**. The app row shows `match`, `drift`, `live`, `manual`,
+   `unverifiable` or `no copies`.
+4. Open the app to inspect every copy or plan a rotation.
 
 ### Configuration
 
@@ -97,28 +110,119 @@ images publish the same tags.
 | `CREDARR_AUDIT_INTERVAL` | `3600` | Initial seconds between audits. A saved setting wins. |
 | `CREDARR_EXTERNAL_URL` | unset | Public URL. An `https` value enables secure cookies. |
 | `CREDARR_SECURE_COOKIES` | unset | Set to `1` behind HTTPS. |
-| `CREDARR_AGENT_PORT` | `8443` | mTLS listener port for agents. `0` disables it. |
-| `CREDARR_AGENT_HOSTNAME` | unset | Name agents use for the console. Added to the listener certificate. |
-| `CREDARR_VAULT_TREE` | unset | Shared delivery tree. Required before creating a sync target. |
-| `CREDARR_VAULT_TREE_KEY` | `<config>/vault-tree.key` | Key file for the shared tree. Keep it outside the tree. |
-| `CREDARR_AGENT_CA_CERT` | unset | Bring-your-own CA certificate. Pair it with the key. |
+| `CREDARR_AGENT_PORT` | `8443` | mTLS listener port for agents. `0` disables it. Publish the same port on the console. |
+| `CREDARR_AGENT_HOSTNAME` | unset | Name agents use for the console. Required for a remote agent and added to the listener certificate. |
+| `CREDARR_AGENT_SANS` | unset | Extra names for the listener certificate, comma-separated. |
+| `CREDARR_VAULT_TREE` | unset | Shared delivery tree. Required before creating a sync target. Mount the same directory into the agent. |
+| `CREDARR_VAULT_TREE_KEY` | `<config>/vault-tree.key` | Key file for the shared tree. Keep it outside the tree. Credarr creates it when the tree is set. |
+| `CREDARR_AGENT_CA_CERT` | unset | Bring-your-own CA certificate. Pair it with the key. Credarr creates one when unset. |
 | `CREDARR_AGENT_CA_KEY` | unset | Key for the brought CA. |
 | `CREDARR_DOCKER_URL` | unset | Optional read-only Docker API for discovery. Never mount the raw socket. |
 
+### What Credarr creates
+
+With the default listener and no brought CA, the first start creates
+`/config/app.db`, `/config/credarr.yaml`, `/config/credentials.yaml`,
+`agent-ca.crt`, `agent-ca.key`, `agent-server.crt` and `agent-server.key`. When
+`CREDARR_VAULT_TREE` is set, it also creates `vault-tree.key` beside the
+database. The admin account exists only after you set the password in the
+browser.
+
+`credentials.yaml` is an empty manifest for the CLI and export. The console's
+topology lives in `app.db`.
+
+### What you provide
+
+- Service URLs and API keys. Add them in the console or import a manifest.
+- `CREDARR_AGENT_HOSTNAME` for any agent that reaches the console by name.
+- `CREDARR_VAULT_TREE` and the directory mounted at that path, if you use
+  delivery.
+- An enrollment token for each agent.
+- The agent stack: the socket proxy, the stacks it may write, and the
+  `CREDARR_AGENT_CA` and `CREDARR_VAULT_TREE_KEY` secrets.
+
 ### Docker delivery agent
 
-Audit and rotation work without an agent. The optional agent updates a stack's
-env file or restarts declared services after a rotation.
+Audit and rotation work without an agent. The optional agent delivers rotated
+values to a Docker host; it updates a stack's env file or restarts declared
+services, and the console never receives a Docker socket.
 
-The agent is its own image, `ghcr.io/ezcodelab/credarr-agent`. The console
-listens on `CREDARR_AGENT_PORT` (default `8443`). Set `CREDARR_AGENT_HOSTNAME`
-to the name agents use, enroll from Settings > Agents & sync, and download
-`agent-ca.crt`. The agent reads the shared tree key (`CREDARR_VAULT_TREE_KEY`)
-and the CA from Docker secrets, and reaches Docker through a socket proxy. To
-bring your own CA, set `CREDARR_AGENT_CA_CERT` and `CREDARR_AGENT_CA_KEY`.
+```yaml
+services:
+  credarr-agent:
+    image: ghcr.io/ezcodelab/credarr-agent:latest
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      CREDARR_AGENT_SERVER: https://credarr.example.com:8443
+      CREDARR_AGENT_ALLOWED_ROOT: /stacks
+      DOCKER_HOST: tcp://socket-proxy:2375
+    secrets:
+      - CREDARR_AGENT_CA
+      - CREDARR_VAULT_TREE_KEY
+    depends_on:
+      socket-proxy:
+        condition: service_healthy
+    networks:
+      - docker_api
+    volumes:
+      - ./agent/state:/var/lib/credarr-agent
+      - ./vault:/vault:ro
+      - /srv/stacks:/stacks
 
-The full compose for the agent, the socket proxy and the shared tree is in
-[`docs/SYNC.md`](docs/SYNC.md).
+  socket-proxy:
+    image: lscr.io/linuxserver/socket-proxy:latest
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:2375/_ping || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    networks:
+      - docker_api
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      - CONTAINERS=1
+      - IMAGES=1
+      - NETWORKS=1
+      - VOLUMES=1
+      - INFO=1
+      - VERSION=1
+      - PING=1
+      - POST=1
+      - ALLOW_START=1
+      - ALLOW_STOP=1
+      - EVENTS=0
+
+secrets:
+  CREDARR_AGENT_CA:
+    file: ./config/agent-ca.crt
+  CREDARR_VAULT_TREE_KEY:
+    file: ./config/vault-tree.key
+
+networks:
+  docker_api:
+    internal: true
+```
+
+Before starting this stack, publish `8443` on the console and set
+`CREDARR_AGENT_HOSTNAME` and `CREDARR_VAULT_TREE=/vault`. Copy `agent-ca.crt`
+(the public CA, never `agent-ca.key`) and `vault-tree.key` from the console's
+`/config` volume into `./config`, point `./vault` at the console's vault
+directory, set `/srv/stacks` to the compose root the agent may write, then
+enroll the agent in Settings > Agents & sync. The reason for each proxy option
+is in [Sync](docs/SYNC.md#socket-proxy-permissions).
 
 ## CLI
 
