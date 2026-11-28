@@ -202,6 +202,39 @@ def test_the_agent_has_its_own_image_and_the_docs_say_so() -> None:
     assert "agent-ca.crt" in readme
 
 
+def test_the_readme_agent_sample_keeps_the_proxy_least_privilege() -> None:
+    """Only the groups the compose workflow needs, with events turned off."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    sample = readme.split("socket-proxy:", 1)[1].split("\nsecrets:", 1)[0]
+    enabled = (
+        "CONTAINERS=1",
+        "IMAGES=1",
+        "NETWORKS=1",
+        "VOLUMES=1",
+        "INFO=1",
+        "VERSION=1",
+        "PING=1",
+        "POST=1",
+        "ALLOW_START=1",
+        "ALLOW_STOP=1",
+    )
+    for option in enabled:
+        assert option in sample, f"the README proxy sample dropped {option}"
+    assert "EVENTS=0" in sample, (
+        "events are on by default in the proxy; the sample must turn them off"
+    )
+    for denied in ("ALLOW_ARCHIVE=0", "ALLOW_RESTARTS=0", "EXEC=0", "SECRETS=0"):
+        assert denied not in sample, (
+            "the README sample lists an endpoint the agent never uses; "
+            "the proxy defaults it to 0"
+        )
+    sync = (ROOT / "docs/SYNC.md").read_text(encoding="utf-8")
+    assert "### Socket proxy permissions" in sync
+    for option in enabled:
+        assert f"`{option}`" in sync, f"docs/SYNC.md does not explain {option}"
+    assert "`EVENTS=0`" in sync
+
+
 def test_the_ui_audit_is_a_real_check_gate() -> None:
     """A gate that is not tracked cannot run on a fresh clone."""
     assert "ui-audit" in make_targets(), "make ui-audit is not defined"

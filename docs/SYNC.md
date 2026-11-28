@@ -277,12 +277,6 @@ the listener failure named.
    configuration is in the environment block:
 
    ```yaml
-   secrets:
-     CREDARR_AGENT_CA:
-       file: ./config/agent-ca.crt
-     CREDARR_VAULT_TREE_KEY:
-       file: ./config/vault-tree.key
-
    services:
      credarr-agent:
        image: ghcr.io/ezcodelab/credarr-agent:latest
@@ -293,7 +287,7 @@ the listener failure named.
        tmpfs:
          - /tmp
        environment:
-         CREDARR_AGENT_SERVER: https://credarr.example:8443
+         CREDARR_AGENT_SERVER: https://credarr.example.com:8443
          CREDARR_AGENT_ALLOWED_ROOT: /stacks
          DOCKER_HOST: tcp://socket-proxy:2375
        secrets:
@@ -303,7 +297,6 @@ the listener failure named.
          socket-proxy:
            condition: service_healthy
        networks:
-         - internal_web
          - docker_api
        volumes:
          - ./agent/state:/var/lib/credarr-agent
@@ -339,33 +332,15 @@ the listener failure named.
          - POST=1
          - ALLOW_START=1
          - ALLOW_STOP=1
-         - ALLOW_ARCHIVE=0
-         - ALLOW_CHANGES=0
-         - ALLOW_EXPORT=0
-         - ALLOW_LOGS=0
-         - ALLOW_PAUSE=0
-         - ALLOW_RESTARTS=0
-         - ALLOW_TOP=0
-         - ALLOW_UNPAUSE=0
-         - AUTH=0
-         - BUILD=0
-         - COMMIT=0
-         - CONFIGS=0
-         - DISTRIBUTION=0
          - EVENTS=0
-         - EXEC=0
-         - NODES=0
-         - PLUGINS=0
-         - SECRETS=0
-         - SERVICES=0
-         - SESSION=0
-         - SWARM=0
-         - SYSTEM=0
-         - TASKS=0
+
+   secrets:
+     CREDARR_AGENT_CA:
+       file: ./config/agent-ca.crt
+     CREDARR_VAULT_TREE_KEY:
+       file: ./config/vault-tree.key
 
    networks:
-     internal_web:
-       external: true
      docker_api:
        internal: true
    ```
@@ -387,15 +362,32 @@ certificate stop authenticating. Revocation is immediate.
 
 ## Privilege
 
-The agent runs `docker compose` on its own host. It does not receive the BFF's
+The agent runs `docker compose` on its own host. It never receives the BFF's
 Docker socket; the BFF has none. The recommended deployment puts the Docker API
-behind the LinuxServer socket proxy and sets `DOCKER_HOST` to it. The proxy
-allows the operations `docker compose up --force-recreate` uses: inspect an
-image, list containers, networks and volumes, create a network when the stack
-needs one, create, start, stop, delete and rename containers. It refuses exec,
-build, secrets, swarm, system, logs and archive access. `ALLOW_START` and
-`ALLOW_STOP` are the only mutating verbs enabled; `POST=1` is required for
-create and delete.
+behind the LinuxServer socket proxy and sets `DOCKER_HOST` to it.
+
+### Socket proxy permissions
+
+`docker compose up --force-recreate` needs only these API groups:
+
+| Option | Why it is enabled |
+| --- | --- |
+| `CONTAINERS=1` | List, inspect, create, rename, stop, start and delete the declared service containers. |
+| `IMAGES=1` | Inspect the image before creating a replacement container. |
+| `NETWORKS=1` | List networks and create the project network when it is missing. |
+| `VOLUMES=1` | List the volumes the compose file references. |
+| `INFO=1` | The agent runs `docker info` at startup to detect rootless or rootful Docker. |
+| `VERSION=1` | Docker client version negotiation. |
+| `PING=1` | Client handshake and the proxy healthcheck. |
+| `POST=1` | Create, delete and rename use HTTP POST. Without it the proxy is read-only. |
+| `ALLOW_START=1` | Start the recreated containers. |
+| `ALLOW_STOP=1` | Stop the old containers before replacement. |
+| `EVENTS=0` | Events are on by default in the proxy. The agent does not stream them. |
+
+The proxy defaults `PING`, `VERSION` and `EVENTS` to `1`; every other group
+defaults to `0`. The sample sets `PING` and `VERSION` explicitly and turns
+`EVENTS` off. `ALLOW_RESTARTS` is not needed because compose stops and starts
+containers; it does not call the restart endpoint.
 
 The proxy still permits container creation and deletion, so a compromised agent
 can control the containers it can reach. Rootless Docker is the default. The

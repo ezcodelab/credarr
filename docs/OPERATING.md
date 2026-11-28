@@ -18,7 +18,7 @@ On demand (`POST /api/v1/audit`), on a persisted schedule (Settings, Audit sched
 
 ## Servarr own-key rotation
 
-The only mint: the service backup API plus its own restart endpoint (`POST /api/<version>/system/restart`). That needs a supervisor that starts the app again (for example LinuxServer s6 images). Three routes, inferred by `GET /credentials/{name}/rotation-options`, in this order:
+The only mint: the service backup API plus its own restart endpoint (`POST /api/<version>/system/restart`). That endpoint makes the process exit so it can start again with the new key. A supervisor must start it; the LinuxServer s6 images are the measured option. A bare process with no supervisor stays down, so the restart never proves the new key. Three routes, inferred by `GET /credentials/{name}/rotation-options`, in this order:
 
 1. **Backup/restore** (default, automatic): download the backup, read `config.xml` out of it, restore a config-only ZIP with the chosen key, restart, then require the new key before touching holders. Destructive to the service `config.xml`. The temporary archive is a full database backup and is secret in full. The download is capped at 1 GiB, the extracted `config.xml` at 8 MiB.
 2. **Reconstructed restore** (opt-in `write.reconstruct_config`, automatic): no backup download, no UI password, no auth change. It rebuilds `config.xml` from `GET /config/host`. It refuses PostgreSQL (or a missing `databaseType`) and a missing critical host field. Unexposed fields (theme, syslog, log rotation) may reset.
