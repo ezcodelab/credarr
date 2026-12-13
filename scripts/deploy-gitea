@@ -3,7 +3,7 @@
 # tag in homelab-applications, and deploy the stack through Arcane.
 #
 #   scripts/deploy-gitea                # build and push the image only
-#   scripts/deploy-gitea --deploy       # also pin (AGit PR) and deploy
+#   scripts/deploy-gitea --deploy       # also pin (branch PR) and deploy
 #   scripts/deploy-gitea --tag NAME     # use NAME instead of the short SHA
 #   scripts/deploy-gitea --dry-run      # print what would run
 #
@@ -12,12 +12,11 @@
 # for a main build. Only main moves :latest. A dirty tree is refused: an image
 # that cannot be traced to a commit cannot be rebuilt or reviewed later.
 #
-# `homelab-applications` main is protected, so the pin travels as a pull
-# request: the commit goes in with AGit (refs/for/main plus a topic), never as
-# a push to main. With GITEA_TOKEN in the environment the script merges that PR
-# and waits for its checks; without it the PR is opened and the deploy stops,
-# so a second run after the merge finishes the job. The token is
-# operator-supplied and never enters argv or the log.
+# `homelab-applications` main is protected, so the pin travels as a branch pull
+# request: a throwaway worktree commits the image tag, pushes a deploy/ branch,
+# and opens the PR with gt. The apps gate owns the merge; this script verifies
+# the pin by content on origin/main, so a squash or merge landing both count and
+# no merge token is needed.
 #
 # This machine must already be logged in to git.ezcloud.casa for `docker push`.
 # The Gitea package is public, so Arcane pulls it without a registry credential.
@@ -29,8 +28,6 @@ registry=git.ezcloud.casa/admin/credarr
 agent_registry=git.ezcloud.casa/admin/credarr-agent
 compose=$apps/compose/credarr/compose.yaml
 agent_compose=$apps/compose/credarr-agent/compose.yaml
-gitea_url=${GITEA_URL:-https://git.ezcloud.casa}
-gitea_url=${gitea_url%/}
 apps_slug=admin/homelab-applications
 merge_timeout=${MERGE_TIMEOUT:-900}
 tag=""
@@ -103,14 +100,9 @@ if [ "$dry_run" = 1 ]; then
     if [ "$deploy" = 1 ]; then
         echo "  would fetch $apps origin main and check whether it already pins $tag"
         echo "  if origin/main does not already pin it, would set the image lines in"
-        echo "    $compose and $agent_compose, then push one AGit pull request"
-        echo "    (refs/for/main, topic credarr-deploy-$tag); main is protected"
-        if [ -n "${GITEA_TOKEN:-}" ]; then
-            echo "  would merge that PR through $gitea_url and wait $merge_timeout s for checks"
-        else
-            echo "  without GITEA_TOKEN it would open the PR and deploy nothing;"
-            echo "    a second run after the merge finishes the deploy"
-        fi
+        echo "    $compose and $agent_compose, then push one branch pull request"
+        echo "    (deploy/credarr-$tag); main is protected and the gate merges it"
+        echo "  would wait up to $merge_timeout s for the pin to land on origin/main"
         echo "  would run: make -C $apps deploy SERVICES=\"credarr credarr-agent\""
     fi
     exit 0
@@ -201,112 +193,53 @@ PY
     fi
     git -C "$pin" commit -m "credarr: deploy $tag" >/dev/null
     sha=$(git -C "$pin" rev-parse HEAD)
-    topic="credarr-deploy-$tag"
+    topic="deploy/credarr-$tag"
 
-    echo "opening the pin PR (AGit refs/for/main, topic $topic)"
-    set +e
-    out=$(git -C "$pin" push origin HEAD:refs/for/main -o "topic=$topic" 2>&1)
-    rc=$?
-    set -e
-    printf '%s\n' "$out"
-    pr=$(printf '%s\n' "$out" | grep -oE 'https?://[^ ]+/pulls/[0-9]+' | head -1)
+    echo "opening the pin PR (branch $topic)"
+    remote_pin=$(git -C "$pin" ls-remote --exit-code origin "refs/heads/$topic" 2>/dev/null | awk '{print $1}' || true)
+    if [ -n "$remote_pin" ]; then
+        git -C "$pin" push --force-with-lease="refs/heads/$topic:$remote_pin" origin "HEAD:refs/heads/$topic"
+    else
+        git -C "$pin" push origin "HEAD:refs/heads/$topic"
+    fi
+    echo "pin PR branch: $topic (head $sha)"
 
-    if [ "$rc" != 0 ]; then
-        echo "error: the AGit push failed; the throwaway commit is discarded" >&2
+    if ! command -v gt >/dev/null 2>&1; then
+        echo "error: gt is not installed; open $topic against main in $apps_slug" >&2
         exit 1
     fi
-    if [ -z "$pr" ]; then
-        echo "error: the AGit push created no readable PR URL." >&2
-        echo "       Gitea prints one only when PULL_REQUEST_PUSH_MESSAGE is on;" >&2
-        echo "       the throwaway commit is discarded." >&2
-        exit 1
-    fi
-    echo "pin PR: $pr"
-
-    if [ -z "${GITEA_TOKEN:-}" ]; then
-        echo "main is protected, so the pin waits for a merge." >&2
-        echo "merge $pr, then run this again (make ship) to deploy." >&2
-        exit 1
+    if ! gt pr create --repo "$apps_slug" --base main --head "$topic" \
+        --title "credarr: deploy $tag" \
+        --body "Pin the credarr and credarr-agent images to $tag." --yes >/dev/null 2>&1; then
+        echo "note: no new pin PR was created (an open one may already exist)" >&2
     fi
 
-    number=${pr##*/}
-    if ! GITEA_TOKEN=$GITEA_TOKEN python3 - \
-        "$gitea_url/api/v1/repos/$apps_slug/pulls/$number" "$sha" "$merge_timeout" <<'PY'
-import json
-import os
-import sys
-import time
-import urllib.error
-import urllib.request
-
-api, head, timeout = sys.argv[1], sys.argv[2], int(sys.argv[3])
-token = os.environ["GITEA_TOKEN"]
-
-
-def call(method, url, payload=None):
-    data = None if payload is None else json.dumps(payload).encode()
-    request = urllib.request.Request(
-        url,
-        data=data,
-        method=method,
-        headers={
-            "Authorization": "token " + token,
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            status = response.status
-            raw = response.read()
-    except urllib.error.HTTPError as error:
-        return error.code, error.read(400).decode("utf-8", "replace")
-    # Gitea answers a successful merge with an empty body (200 merged, 201
-    # scheduled), so only the status code is meaningful there; the poll below
-    # is what reads JSON.
-    if not raw.strip():
-        return status, None
-    try:
-        return status, json.loads(raw)
-    except json.JSONDecodeError:
-        return status, raw.decode("utf-8", "replace")
-
-
-status, body = call("POST", api + "/merge", {
-    "Do": "merge",
-    "merge_when_checks_succeed": True,
-    "head_commit_id": head,
-})
-if status not in (200, 201, 202):
-    print(f"error: merge request failed: HTTP {status} {body}", file=sys.stderr)
-    raise SystemExit(1)
-
-deadline = time.time() + timeout
-while time.time() < deadline:
-    status, pull = call("GET", api)
-    if status in (401, 403, 404):
-        print(f"error: cannot read the pull request: HTTP {status} {pull}", file=sys.stderr)
-        raise SystemExit(1)
-    if status == 200 and isinstance(pull, dict):
-        if pull.get("merged"):
-            print(f"merged {pull.get('html_url') or api}")
+    # Verify by content on origin/main: a squash or merge landing both count,
+    # and the apps gate owns the merge, so no token is needed here.
+    merged=0
+    deadline=$(( $(date +%s) + merge_timeout ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        git -C "$apps" fetch --quiet origin main
+        pinned=$(git -C "$apps" show origin/main:compose/credarr/compose.yaml 2>/dev/null |
+            sed -n 's/^[[:space:]]*image:[[:space:]]*//p' | head -1)
+        agent_pinned=""
+        if git -C "$apps" cat-file -e origin/main:compose/credarr-agent/compose.yaml 2>/dev/null; then
+            agent_pinned=$(git -C "$apps" show origin/main:compose/credarr-agent/compose.yaml 2>/dev/null |
+                sed -n 's/^[[:space:]]*image:[[:space:]]*//p' | head -1)
+        fi
+        if [ "$pinned" = "$image" ] &&
+            { [ -z "$agent_pinned" ] || [ "$agent_pinned" = "$agent_image" ]; }; then
+            merged=1
             break
-        if pull.get("state") == "closed":
-            print("error: the pull request closed without merging", file=sys.stderr)
-            raise SystemExit(1)
-    time.sleep(5)
-else:
-    print(f"error: not merged after {timeout}s; merge the PR by hand and re-run",
-          file=sys.stderr)
-    raise SystemExit(1)
-PY
-    then
-        echo "error: the pin PR was not merged; the throwaway commit is discarded" >&2
+        fi
+        sleep 15
+    done
+    if [ "$merged" -ne 1 ]; then
+        echo "error: the pin did not land on origin/main within ${merge_timeout}s;" >&2
+        echo "the throwaway commit is discarded; re-run after the PR merges" >&2
         exit 1
     fi
 
-    # main equalled origin/main before the PR, so the merge only moves it
-    # forward; a rebase or squash merge still fast-forwards.
     git -C "$apps" fetch --quiet origin main
     git -C "$apps" merge --ff-only --quiet origin/main
 fi
